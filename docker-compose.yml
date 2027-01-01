@@ -1,0 +1,32 @@
+services:
+  ytdlp-home:
+    image: ytdlp-home:${IMAGE_TAG:-latest}
+    container_name: ytdlp-home
+    pull_policy: never
+    restart: unless-stopped
+    ports:
+      - "${APP_PORT:-8080}:8000"
+    environment:
+      PUID: "${PUID:-1000}"
+      PGID: "${PGID:-1000}"
+      DOWNLOADS_DIR: /downloads
+      DATA_DIR: /data
+      AUDIO_QUALITY: "${AUDIO_QUALITY:-192K}"
+    volumes:
+      - "${HOST_DOWNLOADS_PATH:?Укажите HOST_DOWNLOADS_PATH в .env — абсолютный путь к папке загрузок на хосте}:/downloads"
+      - ytdlp_data:/data
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=4)",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  ytdlp_data:

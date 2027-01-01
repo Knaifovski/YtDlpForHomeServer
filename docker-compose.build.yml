@@ -1,0 +1,5 @@
+services:
+  ytdlp-home:
+    build:
+      context: .
+      dockerfile: Dockerfile
