@@ -1,5 +1,7 @@
 # YtDlpForHomeServer
 
+Репозиторий: <https://github.com/Knaifovski/YtDlpForHomeServer> (ветка `main`).
+
 Домашний веб-загрузчик видео, аудио и картинок. Вставляете ссылку (или картинку из буфера), выбираете формат (и при необходимости разрешение), нажимаете кнопку нужной папки — файл сохраняется на сервер. Один Docker-контейнер, управляется через Portainer.
 
 ## Возможности
@@ -28,6 +30,9 @@
 Нужны Python 3.12+ и (для реальных загрузок) `ffmpeg`, `yt-dlp` и `deno` в `PATH`. Для запуска тестов внешние утилиты не нужны.
 
 ```bash
+git clone https://github.com/Knaifovski/YtDlpForHomeServer.git
+cd YtDlpForHomeServer
+
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements-dev.txt
@@ -95,19 +100,19 @@ cp .env.example .env
 
 **Вариант А — в Portainer (публичный репозиторий):**
 
-1. Запушьте репозиторий на GitHub/Gitea/GitLab.
+1. Убедитесь, что репозиторий и ветка `main` доступны: <https://github.com/Knaifovski/YtDlpForHomeServer>.
 2. В Portainer: **Images → Build a new image**.
 3. Укажите имя образа с уникальным тегом, например `ytdlp-home:2027.01.1`.
-4. В качестве источника укажите URL Git-архива, например  
-   `https://github.com/<owner>/<repo>/archive/refs/heads/main.tar.gz`
-5. Путь к Dockerfile внутри архива: `<repo>-main/Dockerfile` (для ветки `main`; проверьте имя папки в архиве).
+4. В качестве источника укажите URL Git-архива ветки `main`:  
+   `https://github.com/Knaifovski/YtDlpForHomeServer/archive/refs/heads/main.tar.gz`
+5. Путь к Dockerfile внутри архива: `YtDlpForHomeServer-main/Dockerfile`.
 
 Для приватного репозитория URL, скорее всего, потребует токен — проще использовать вариант Б.
 
 **Вариант Б — на сервере из клона репозитория (приватный репозиторий, локальная разработка):**
 
 ```bash
-git clone <repo-url> ytdlp-home
+git clone https://github.com/Knaifovski/YtDlpForHomeServer.git ytdlp-home
 cd ytdlp-home
 cp .env.example .env   # заполните HOST_DOWNLOADS_PATH, PUID, PGID, IMAGE_TAG
 docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build --force-recreate
@@ -118,7 +123,7 @@ docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build -
 ### 3. Добавьте стек в Portainer
 
 1. **Stacks → Add stack**.
-2. Выберите **Git Repository**, укажите репозиторий и ветку.
+2. Выберите **Git Repository**: repository URL — `https://github.com/Knaifovski/YtDlpForHomeServer`, ветка `main`. Если репозиторий приватный, укажите в Portainer способ доступа (токен/credentials).
 3. **Compose path:** `docker-compose.yml` (это базовый файл без `build`).
 4. В **Environment variables** задайте:
    - `HOST_DOWNLOADS_PATH=/mnt/media`
