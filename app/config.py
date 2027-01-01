@@ -6,6 +6,8 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from .images import MAX_IMAGE_BYTES
+
 #: Video height limits accepted by the API. ``None`` means "maximum available".
 ALLOWED_MAX_HEIGHTS: tuple[int, ...] = (360, 480, 720, 1080, 1440, 2160)
 
@@ -28,6 +30,7 @@ class Settings:
     ytdlp_bin: str = "yt-dlp"
     cleanup_interval_seconds: float = DEFAULT_CLEANUP_INTERVAL_SECONDS
     progress_update_interval: float = 0.35
+    max_image_bytes: int = MAX_IMAGE_BYTES
 
     @property
     def db_path(self) -> Path:

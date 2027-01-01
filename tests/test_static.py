@@ -95,7 +95,15 @@ def test_required_ui_copy_and_controls_exist() -> None:
         'id="editToggle"',
         'id="themeTrigger"',
         'id="themeMenu"',
-        'id="activeList"',
+        'data-mode="image"',
+        'id="imageField"',
+        'id="imageDrop"',
+        'id="imageFilename"',
+        'id="imageError"',
+        'id="imageResult"',
+        'id="queueWidget"',
+        'id="queueList"',
+        'id="queueCount"',
         'id="historyList"',
         'id="loadMoreBtn"',
         'id="locationModal"',
@@ -110,5 +118,17 @@ def test_required_ui_copy_and_controls_exist() -> None:
         "Создать папку",
         "Новая локация",
         "Пиксель (ретро)",
+        "Картинка",
+        "Вставьте картинку из буфера",
+        "PNG, JPEG, WebP, GIF до 50 МБ",
+        "История загрузок",
+        "Повторить",
+        "Закрыть",
+        "Отменить",
     ]:
         assert needle in (html + js), needle
+    assert 'id="activeList"' not in html
+    assert "const MAX_IMAGE_BYTES = 50 * 1024 * 1024;" in js
+    assert "const QUEUE_FADE_MS = 10000;" in js
+    assert '/api/images' in js
+    assert "/dismiss" in js

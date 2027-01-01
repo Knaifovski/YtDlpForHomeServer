@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import shutil
@@ -10,6 +11,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from .config import ROOT_LABEL, TEMP_DIR_NAME
+from .images import auto_image_basename
 
 logger = logging.getLogger("ytdlp_home.paths")
 
@@ -223,6 +225,79 @@ class Storage:
 
         new_rel = self.join_rel(normalized, folder_name)
         return self.browse(new_rel)
+
+    # -- images ------------------------------------------------------------
+    def save_image(
+        self,
+        rel: object,
+        data: bytes,
+        base_name: str | None,
+        extension: str,
+    ) -> tuple[str, str]:
+        """Atomically save an image without overwriting existing files.
+
+        Returns (relative_output_path, filename).
+        """
+
+        normalized, dest = self.resolve_dir(rel)
+        if not self.is_writable_dir(dest):
+            raise PathError("Папка недоступна для записи.", 409)
+        base = base_name or auto_image_basename()
+        temp_path: Path | None = None
+        try:
+            fd, temp_name = tempfile.mkstemp(prefix=".ytdlp-img-", dir=dest)
+            temp_path = Path(temp_name)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+            os.chmod(temp_path, 0o644)
+
+            for attempt in range(1, 1000):
+                suffix = "" if attempt == 1 else f"-{attempt}"
+                filename = f"{base}{suffix}.{extension}"
+                final = dest / filename
+                if final.exists() or final.is_symlink():
+                    continue
+                try:
+                    os.link(temp_path, final)
+                except FileExistsError:
+                    continue
+                except OSError as exc:
+                    if exc.errno not in (
+                        errno.EPERM,
+                        errno.EOPNOTSUPP,
+                        errno.ENOSYS,
+                        errno.EXDEV,
+                        errno.EMLINK,
+                    ):
+                        raise
+                    # Filesystems without hard links: reserve the final name
+                    # atomically with O_EXCL and write the bytes directly.
+                    try:
+                        out_fd = os.open(
+                            final, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644
+                        )
+                    except FileExistsError:
+                        continue
+                    try:
+                        with os.fdopen(out_fd, "wb") as out:
+                            out.write(data)
+                    except Exception:
+                        final.unlink(missing_ok=True)
+                        raise
+                return self.join_rel(normalized, filename), filename
+            raise PathError("Не удалось подобрать уникальное имя файла.", 409)
+        except PathError:
+            raise
+        except PermissionError as exc:
+            raise PathError("Нет прав на запись в папку назначения.", 409) from exc
+        except OSError as exc:
+            raise PathError("Не удалось сохранить картинку.", 409) from exc
+        finally:
+            if temp_path is not None:
+                try:
+                    temp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     # -- temporary files ---------------------------------------------------
     def prepare_job_temp(self, job_id: int) -> Path:

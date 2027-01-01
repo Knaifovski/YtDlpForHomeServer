@@ -42,6 +42,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     error TEXT,
     output_file TEXT,
     already_existed INTEGER NOT NULL DEFAULT 0,
+    queue_dismissed INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     started_at TEXT,
     finished_at TEXT
@@ -67,6 +68,7 @@ _JOB_FIELDS = (
     "error",
     "output_file",
     "already_existed",
+    "queue_dismissed",
     "created_at",
     "started_at",
     "finished_at",
@@ -81,6 +83,7 @@ _UPDATABLE_JOB_FIELDS = {
     "error",
     "output_file",
     "already_existed",
+    "queue_dismissed",
     "started_at",
     "finished_at",
     "location_id",
@@ -124,6 +127,13 @@ class Database:
             try:
                 conn.execute("PRAGMA journal_mode = WAL")
                 conn.executescript(_SCHEMA)
+                columns = {
+                    row["name"] for row in conn.execute("PRAGMA table_info(jobs)").fetchall()
+                }
+                if "queue_dismissed" not in columns:
+                    conn.execute(
+                        "ALTER TABLE jobs ADD COLUMN queue_dismissed INTEGER NOT NULL DEFAULT 0"
+                    )
                 conn.commit()
             finally:
                 conn.close()
@@ -142,6 +152,7 @@ class Database:
     def _job(row: sqlite3.Row) -> dict[str, Any]:
         data = {field: row[field] for field in _JOB_FIELDS}
         data["already_existed"] = bool(data["already_existed"])
+        data["queue_dismissed"] = bool(data.get("queue_dismissed", 0))
         return data
 
     # -- locations ---------------------------------------------------------
@@ -280,6 +291,18 @@ class Database:
             finally:
                 conn.close()
 
+    def list_unresolved_errors(self) -> list[dict[str, Any]]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT * FROM jobs WHERE status = 'error' AND queue_dismissed = 0"
+                    " ORDER BY finished_at DESC, id DESC"
+                ).fetchall()
+                return [self._job(row) for row in rows]
+            finally:
+                conn.close()
+
     def list_finished_jobs(self, limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
         with self._lock:
             conn = self._connect()
@@ -325,7 +348,7 @@ class Database:
         values = []
         assignments = []
         for key, value in fields.items():
-            if key == "already_existed":
+            if key in ("already_existed", "queue_dismissed"):
                 value = int(bool(value))
             assignments.append(f"{key} = ?")
             values.append(value)

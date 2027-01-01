@@ -391,9 +391,23 @@ class DownloadManager:
             location_name=job["location_name"],
             rel_path=job["rel_path"],
         )
+        if job["status"] == "error":
+            self.db.update_job(job_id, queue_dismissed=True)
         self.logger.info("Job %s: retry created job %s", job_id, new_job["id"])
         self.notify()
         return new_job
+
+    def dismiss_job(self, job_id: int) -> dict[str, Any]:
+        """Mark an error notification as handled (history is not touched)."""
+
+        job = self.db.get_job(job_id)
+        if job is None:
+            raise JobActionError("Задача не найдена.", 404)
+        if job["status"] != "error":
+            raise JobActionError("Закрыть можно только ошибочную задачу.")
+        updated = self.db.update_job(job_id, queue_dismissed=True)
+        self.logger.info("Job %s: error notification dismissed", job_id)
+        return updated or job
 
     def cleanup_orphans_now(self) -> list[str]:
         active = {self._current_job_id} if self._current_job_id is not None else set()

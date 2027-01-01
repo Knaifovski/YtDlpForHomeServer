@@ -8,6 +8,11 @@
   const DEFAULT_THEME = "macos";
   const POLL_INTERVAL_MS = 1000;
   const HISTORY_PAGE = 50;
+  const MAX_IMAGE_BYTES = 50 * 1024 * 1024;
+  const QUEUE_FADE_MS = 10000;
+  const QUEUE_FADE_ANIM_MS = 560;
+  const ALLOWED_MODES = ["video", "audio", "image"];
+  const ALLOWED_HEIGHTS = ["360", "480", "720", "1080", "1440", "2160"];
 
   const THEMES = [
     {
@@ -42,6 +47,13 @@
     },
   ];
 
+  const IMAGE_FORMATS = {
+    png: { mime: "image/png", label: "PNG" },
+    jpg: { mime: "image/jpeg", label: "JPEG" },
+    gif: { mime: "image/gif", label: "GIF" },
+    webp: { mime: "image/webp", label: "WebP" },
+  };
+
   const STATUS_LABELS = {
     queued: "В очереди",
     downloading: "Скачивается",
@@ -51,7 +63,6 @@
     cancelled: "Отменено",
   };
   const ACTIVE_STATUSES = new Set(["queued", "downloading", "processing"]);
-  const CANCELABLE_STATUSES = new Set(["queued", "downloading", "processing"]);
   const RETRYABLE_STATUSES = new Set(["error", "cancelled"]);
 
   const $ = (selector, root = document) => root.querySelector(selector);
@@ -94,6 +105,19 @@
     return many;
   }
 
+  function formatBytes(size) {
+    if (typeof size !== "number" || !Number.isFinite(size) || size < 0) return "";
+    if (size < 1024) return `${Math.round(size)} Б`;
+    const units = ["КБ", "МБ", "ГБ"];
+    let value = size / 1024;
+    let index = 0;
+    while (value >= 1024 && index < units.length - 1) {
+      value /= 1024;
+      index += 1;
+    }
+    return `${value.toLocaleString("ru-RU", { maximumFractionDigits: 1 })} ${units[index]}`;
+  }
+
   function formatBytesPerSecond(speed) {
     if (typeof speed !== "number" || !Number.isFinite(speed) || speed <= 0) return null;
     const units = ["Б/с", "КБ/с", "МБ/с", "ГБ/с"];
@@ -127,6 +151,101 @@
       hour: "2-digit",
       minute: "2-digit",
     });
+  }
+
+  function parseFinishedAt(job) {
+    const value = Date.parse((job && job.finished_at) || "");
+    return Number.isFinite(value) ? value : 0;
+  }
+
+  function compareFinishedDesc(a, b) {
+    const diff = parseFinishedAt(b) - parseFinishedAt(a);
+    return diff !== 0 ? diff : (b.id || 0) - (a.id || 0);
+  }
+
+  function sniffImageBytes(bytes) {
+    if (
+      bytes.length >= 8 &&
+      bytes[0] === 0x89 &&
+      bytes[1] === 0x50 &&
+      bytes[2] === 0x4e &&
+      bytes[3] === 0x47 &&
+      bytes[4] === 0x0d &&
+      bytes[5] === 0x0a &&
+      bytes[6] === 0x1a &&
+      bytes[7] === 0x0a
+    ) {
+      return "png";
+    }
+    if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+      return "jpg";
+    }
+    if (bytes.length >= 6) {
+      const signature = String.fromCharCode(...bytes.slice(0, 6));
+      if (signature === "GIF87a" || signature === "GIF89a") return "gif";
+    }
+    if (bytes.length >= 12) {
+      const riff = String.fromCharCode(...bytes.slice(0, 4));
+      const webp = String.fromCharCode(...bytes.slice(8, 12));
+      if (riff === "RIFF" && webp === "WEBP") return "webp";
+    }
+    return null;
+  }
+
+  function blobToBase64(blob) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const result = String(reader.result || "");
+        const comma = result.indexOf(",");
+        resolve(comma >= 0 ? result.slice(comma + 1) : result);
+      };
+      reader.onerror = () => reject(new Error("Не удалось прочитать картинку."));
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  function getImageDimensions(url) {
+    return new Promise((resolve) => {
+      const image = new Image();
+      image.onload = () => resolve({ width: image.naturalWidth, height: image.naturalHeight });
+      image.onerror = () => resolve(null);
+      image.src = url;
+    });
+  }
+
+  function validateImageFilenameClient(raw) {
+    const value = raw.trim();
+    if (!value) return null;
+    if (value.startsWith(".")) return "Имя файла не может начинаться с точки.";
+    if (value.includes("/") || value.includes("\\")) {
+      return "Имя файла не должно содержать «/» или «\\».";
+    }
+    if (/[\u0000-\u001f\u007f]/.test(value)) return "Имя файла содержит недопустимые символы.";
+    const base = value
+      .replace(/\.(png|jpe?g|webp|gif)$/i, "")
+      .replace(/[ .]+$/g, "");
+    if (!base) return "Введите имя файла или оставьте поле пустым для автоимени.";
+    if (base.startsWith(".")) return "Имя файла не может начинаться с точки.";
+    if ([...base].length > 120 || new TextEncoder().encode(base).length > 200) {
+      return "Имя файла слишком длинное (до 120 символов).";
+    }
+    return null;
+  }
+
+  function revealElement(element) {
+    if (!element) return;
+    try {
+      const reduce =
+        window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      element.scrollIntoView({ behavior: reduce ? "auto" : "smooth", block: "center" });
+    } catch {
+      try {
+        element.scrollIntoView();
+      } catch {
+        /* ignore */
+      }
+    }
   }
 
   class ApiError extends Error {
@@ -184,8 +303,21 @@
     themeTriggerDot: $("#themeTriggerDot"),
     themeTriggerName: $("#themeTriggerName"),
     themeMenu: $("#themeMenu"),
+    urlField: $("#urlField"),
     urlInput: $("#urlInput"),
     urlError: $("#urlError"),
+    imageField: $("#imageField"),
+    imageDrop: $("#imageDrop"),
+    imageEmpty: $("#imageEmpty"),
+    imagePreview: $("#imagePreview"),
+    imageThumb: $("#imageThumb"),
+    imageMeta: $("#imageMeta"),
+    imageDims: $("#imageDims"),
+    imageClearBtn: $("#imageClearBtn"),
+    imageNameRow: $("#imageNameRow"),
+    imageFilename: $("#imageFilename"),
+    imageError: $("#imageError"),
+    imageResult: $("#imageResult"),
     modeToggle: $("#modeToggle"),
     resolutionField: $("#resolutionField"),
     resolutionSelect: $("#resolutionSelect"),
@@ -194,15 +326,15 @@
     locationsError: $("#locationsError"),
     editToggle: $("#editToggle"),
     newLocationBtn: $("#newLocationBtn"),
-    activeWrap: $("#activeWrap"),
-    activeList: $("#activeList"),
     historyList: $("#historyList"),
     historyEmpty: $("#historyEmpty"),
     loadMoreBtn: $("#loadMoreBtn"),
     historyCount: $("#historyCount"),
     queueError: $("#queueError"),
-    downloadsSummary: $("#downloadsSummary"),
-    activityBadge: $("#activityBadge"),
+    queueWidget: $("#queueWidget"),
+    queueDot: $("#queueDot"),
+    queueCount: $("#queueCount"),
+    queueList: $("#queueList"),
     locationModal: $("#locationModal"),
     locationForm: $("#locationForm"),
     locationModalTitle: $("#locationModalTitle"),
@@ -244,6 +376,9 @@
     themeMenuOpen: false,
     mode: "video",
     resolution: "max",
+    stagedImage: null,
+    imageStageToken: 0,
+    imageSaving: false,
     locations: [],
     locationsLoaded: false,
     locationsError: null,
@@ -253,6 +388,7 @@
     pendingDelete: null,
     deleting: false,
     active: [],
+    unresolvedErrors: [],
     finished: [],
     finishedTotal: 0,
     historyExtended: false,
@@ -261,6 +397,12 @@
     pollTimer: null,
     pollBusy: false,
     loadMoreBusy: false,
+    queueGhosts: new Map(),
+    queueRecent: new Map(),
+    queueTimers: new Map(),
+    queueFading: new Set(),
+    queueAnimating: 0,
+    queueActionIds: new Set(),
     urlSubmitting: false,
     toastTimer: null,
   };
@@ -271,11 +413,15 @@
   function showToast(message, kind = "info") {
     window.clearTimeout(state.toastTimer);
     els.toast.textContent = message;
-    els.toast.className = "toast" + (kind === "error" ? " is-error" : kind === "success" ? " is-success" : "");
+    els.toast.className =
+      "toast" + (kind === "error" ? " is-error" : kind === "success" ? " is-success" : "");
     els.toast.hidden = false;
-    state.toastTimer = window.setTimeout(() => {
-      els.toast.hidden = true;
-    }, kind === "error" ? 5200 : 3400);
+    state.toastTimer = window.setTimeout(
+      () => {
+        els.toast.hidden = true;
+      },
+      kind === "error" ? 5200 : 3400
+    );
   }
 
   function setError(element, message) {
@@ -387,6 +533,7 @@
     modalStack.push({ backdrop, prevFocus });
     document.body.classList.add("modal-open");
     if (els.appShell) els.appShell.inert = true;
+    if (els.queueWidget) els.queueWidget.inert = true;
     const focusable = getFocusable(backdrop);
     const target =
       initialFocus && focusable.includes(initialFocus)
@@ -409,6 +556,7 @@
     if (!modalStack.length) {
       document.body.classList.remove("modal-open");
       if (els.appShell) els.appShell.inert = false;
+      if (els.queueWidget) els.queueWidget.inert = false;
     }
     if (entry.prevFocus && document.contains(entry.prevFocus)) {
       try {
@@ -465,10 +613,10 @@
   }
 
   // ---------------------------------------------------------------------
-  // Format and resolution controls
+  // Format, resolution and image mode
   // ---------------------------------------------------------------------
   function setMode(mode, { focus = false } = {}) {
-    if (mode !== "video" && mode !== "audio") return;
+    if (!ALLOWED_MODES.includes(mode)) return;
     state.mode = mode;
     $$(".segment", els.modeToggle).forEach((button) => {
       const active = button.dataset.mode === mode;
@@ -477,11 +625,26 @@
       button.tabIndex = active ? 0 : -1;
       if (active && focus) button.focus();
     });
-    els.resolutionField.hidden = mode === "audio";
-    els.formatHint.textContent =
-      mode === "audio"
-        ? "Извлечём звук в MP3 192 кбит/с — разрешение для аудио не используется."
-        : "Берём максимально доступное качество; при равном разрешении — H.264/AAC в MP4.";
+    const isImage = mode === "image";
+    els.urlField.hidden = isImage;
+    els.imageField.hidden = !isImage;
+    els.resolutionField.hidden = mode !== "video";
+    if (mode === "audio") {
+      els.formatHint.textContent =
+        "Извлечём звук в MP3 192 кбит/с — разрешение для аудио не используется.";
+    } else if (isImage) {
+      els.formatHint.textContent =
+        "После вставки нажмите кнопку локации, чтобы сохранить картинку. PNG, JPEG, WebP, GIF до 50 МБ.";
+    } else {
+      els.formatHint.textContent =
+        "Берём максимально доступное качество; при равном разрешении — H.264/AAC в MP4.";
+    }
+    if (isImage) {
+      setError(els.urlError, null);
+    } else {
+      setError(els.imageError, null);
+      els.imageResult.hidden = true;
+    }
   }
 
   function validateUrlClient(raw) {
@@ -498,6 +661,227 @@
       return "Ссылка должна начинаться с http:// или https://.";
     }
     return null;
+  }
+
+  // ---------------------------------------------------------------------
+  // Staged image
+  // ---------------------------------------------------------------------
+  function renderStagedImage() {
+    const staged = state.stagedImage;
+    if (staged) {
+      els.imageEmpty.hidden = true;
+      els.imagePreview.hidden = false;
+      els.imageDrop.classList.add("has-image");
+      els.imageThumb.src = staged.previewUrl;
+      els.imageMeta.textContent = staged.metaText;
+      els.imageDims.textContent = staged.dimsText || "";
+      els.imageDims.hidden = !staged.dimsText;
+      els.imageNameRow.hidden = false;
+    } else {
+      els.imageEmpty.hidden = false;
+      els.imagePreview.hidden = true;
+      els.imageDrop.classList.remove("has-image");
+      els.imageThumb.removeAttribute("src");
+      els.imageNameRow.hidden = true;
+    }
+  }
+
+  function clearStagedImage({ keepResult = false } = {}) {
+    state.imageStageToken += 1;
+    if (state.stagedImage && state.stagedImage.previewUrl) {
+      try {
+        URL.revokeObjectURL(state.stagedImage.previewUrl);
+      } catch {
+        /* ignore */
+      }
+    }
+    state.stagedImage = null;
+    els.imageFilename.value = "";
+    setError(els.imageError, null);
+    if (!keepResult) {
+      els.imageResult.hidden = true;
+      els.imageResult.textContent = "";
+    }
+    renderStagedImage();
+  }
+
+  async function stageImageFile(file) {
+    const token = ++state.imageStageToken;
+    if (!file) {
+      setError(els.imageError, "В буфере нет картинки.");
+      return;
+    }
+    if (file.size > MAX_IMAGE_BYTES) {
+      setError(
+        els.imageError,
+        `Картинка больше допустимого размера (${formatBytes(MAX_IMAGE_BYTES)}).`
+      );
+      return;
+    }
+    let bytes;
+    try {
+      bytes = new Uint8Array(await file.arrayBuffer());
+    } catch {
+      if (token === state.imageStageToken) {
+        setError(els.imageError, "Не удалось прочитать картинку из буфера.");
+      }
+      return;
+    }
+    if (token !== state.imageStageToken) return;
+    if (!bytes.length) {
+      setError(els.imageError, "Пустые данные картинки.");
+      return;
+    }
+    if (bytes.length > MAX_IMAGE_BYTES) {
+      setError(
+        els.imageError,
+        `Картинка больше допустимого размера (${formatBytes(MAX_IMAGE_BYTES)}).`
+      );
+      return;
+    }
+    const extension = sniffImageBytes(bytes);
+    if (!extension) {
+      setError(
+        els.imageError,
+        "Формат картинки не поддерживается. Допустимы PNG, JPEG, WebP и GIF."
+      );
+      return;
+    }
+    let base64;
+    try {
+      base64 = await blobToBase64(new Blob([bytes]));
+    } catch {
+      if (token === state.imageStageToken) {
+        setError(els.imageError, "Не удалось прочитать картинку из буфера.");
+      }
+      return;
+    }
+    if (token !== state.imageStageToken) return;
+    const format = IMAGE_FORMATS[extension];
+    let previewUrl;
+    try {
+      previewUrl = URL.createObjectURL(new Blob([bytes], { type: format.mime }));
+    } catch {
+      setError(els.imageError, "Не удалось подготовить превью картинки.");
+      return;
+    }
+    const dimensions = await getImageDimensions(previewUrl);
+    if (token !== state.imageStageToken) {
+      try {
+        URL.revokeObjectURL(previewUrl);
+      } catch {
+        /* ignore */
+      }
+      return;
+    }
+    if (state.stagedImage && state.stagedImage.previewUrl) {
+      try {
+        URL.revokeObjectURL(state.stagedImage.previewUrl);
+      } catch {
+        /* ignore */
+      }
+    }
+    const dimsText =
+      dimensions && dimensions.width && dimensions.height
+        ? `${dimensions.width} × ${dimensions.height} px`
+        : "";
+    state.stagedImage = {
+      bytes,
+      base64,
+      extension,
+      mime: format.mime,
+      size: bytes.length,
+      previewUrl,
+      metaText: `${format.label} · ${formatBytes(bytes.length)}`,
+      dimsText,
+    };
+    els.imageFilename.value = "";
+    setError(els.imageError, null);
+    els.imageResult.hidden = true;
+    closeThemeMenu();
+    setMode("image");
+    renderStagedImage();
+    els.imageDrop.focus({ preventScroll: true });
+    revealElement(els.imageDrop);
+  }
+
+  function clipboardImageFile(clipboardData) {
+    if (!clipboardData) return null;
+    const items = clipboardData.items ? Array.from(clipboardData.items) : [];
+    for (const item of items) {
+      if (item.kind === "file" && item.type && item.type.startsWith("image/")) {
+        const file = item.getAsFile();
+        if (file) return file;
+      }
+    }
+    const files = clipboardData.files ? Array.from(clipboardData.files) : [];
+    for (const file of files) {
+      if (file && file.type && file.type.startsWith("image/")) return file;
+    }
+    return null;
+  }
+
+  function handleDocumentPaste(event) {
+    if (topModal()) return;
+    const clipboard = event.clipboardData;
+    if (!clipboard) return;
+    const file = clipboardImageFile(clipboard);
+    const target = event.target;
+    const editable =
+      target instanceof HTMLElement &&
+      Boolean(target.closest("input, textarea, select, [contenteditable='true']"));
+    if (file) {
+      const allowed = state.mode === "image" || target === els.urlInput || !editable;
+      if (!allowed) return;
+      event.preventDefault();
+      stageImageFile(file);
+      return;
+    }
+    if (state.mode === "image" && !editable) {
+      setError(
+        els.imageError,
+        "В буфере нет картинки. Скопируйте изображение (PNG, JPEG, WebP или GIF)."
+      );
+    }
+  }
+
+  async function handleImageSave(location, button) {
+    if (state.imageSaving) return;
+    if (!state.stagedImage) {
+      setError(
+        els.imageError,
+        "Сначала вставьте картинку из буфера (Ctrl+V / ⌘V)."
+      );
+      els.imageDrop.focus();
+      return;
+    }
+    const filenameRaw = els.imageFilename.value.trim();
+    const nameError = validateImageFilenameClient(filenameRaw);
+    if (nameError) {
+      setError(els.imageError, nameError);
+      els.imageFilename.focus();
+      return;
+    }
+    setError(els.imageError, null);
+    els.imageResult.hidden = true;
+    const staged = state.stagedImage;
+    state.imageSaving = true;
+    button.disabled = true;
+    try {
+      const body = { location_id: location.id, data_base64: staged.base64 };
+      if (filenameRaw) body.filename = filenameRaw;
+      const saved = await api("/api/images", { method: "POST", body });
+      clearStagedImage({ keepResult: true });
+      els.imageResult.textContent = `Сохранено: ${saved.location_name} · ${saved.output_file}`;
+      els.imageResult.hidden = false;
+      showToast(`Картинка сохранена: ${saved.filename}`, "success");
+      els.imageDrop.focus({ preventScroll: true });
+    } catch (error) {
+      setError(els.imageError, error.message || "Не удалось сохранить картинку.");
+    } finally {
+      state.imageSaving = false;
+      if (button && document.contains(button)) button.disabled = false;
+    }
   }
 
   // ---------------------------------------------------------------------
@@ -525,7 +909,7 @@
       .map((loc) => {
         const name = esc(loc.name);
         const path = esc(formatPath(loc.rel_path));
-        const actionLabel = state.editing ? "Редактировать локацию" : "Скачать в локацию";
+        const actionLabel = state.editing ? "Редактировать локацию" : "Сохранить в локацию";
         const editButton = state.editing
           ? `<button type="button" class="location-edit-btn" data-edit-location="${loc.id}" aria-label="Редактировать локацию ${name}" title="Редактировать">${icon("pencil")}</button>`
           : "";
@@ -567,6 +951,10 @@
 
   async function handleDownloadClick(location, button) {
     if (state.urlSubmitting) return;
+    if (state.mode === "image") {
+      await handleImageSave(location, button);
+      return;
+    }
     const validation = validateUrlClient(els.urlInput.value);
     if (validation) {
       setError(els.urlError, validation);
@@ -908,25 +1296,110 @@
   }
 
   // ---------------------------------------------------------------------
-  // Jobs
+  // History (finished jobs, unlimited)
   // ---------------------------------------------------------------------
   function resolutionLabel(job) {
     if (job.mode === "audio") return "Аудио · MP3";
     return job.max_height ? `Видео · до ${job.max_height}p` : "Видео · максимальное";
   }
 
-  function buildProgressHtml(job) {
+  function historyJobCard(job) {
+    const status = job.status;
+    const title = job.title || job.url;
+    const feedIcon = job.mode === "audio" ? "audio" : "video";
+    const destinationPath = job.rel_path ? ` · ${formatPath(job.rel_path)}` : "";
+    const retryButton = RETRYABLE_STATUSES.has(status)
+      ? `<button type="button" class="btn btn-ghost btn-small" data-job-action="retry" data-job-id="${job.id}">${icon("retry")}<span>Повторить</span></button>`
+      : "";
+
+    let resultHtml = "";
+    if (status === "done") {
+      if (job.output_file) {
+        resultHtml += `<p class="job-result"><span class="job-result-label">Файл:</span><span class="job-result-path">${esc(job.output_file)}</span></p>`;
+      }
+      if (job.already_existed) {
+        resultHtml += `<p class="job-note">Файл уже существовал, не перезаписан.</p>`;
+      }
+    }
+    const errorHtml =
+      status === "error"
+        ? `<p class="job-error">${esc(job.error || "Загрузка завершилась с ошибкой.")}</p>`
+        : "";
+    const finishedChip = job.finished_at
+      ? `<span class="chip">${esc(formatDateTime(job.finished_at))}</span>`
+      : "";
+
+    return `
+      <article class="job job--${esc(status)}" data-job-id="${job.id}">
+        <div class="job-main">
+          <span class="job-icon" aria-hidden="true">${icon(feedIcon)}</span>
+          <div class="job-body">
+            <div class="job-top">
+              <h3 class="job-title" title="${esc(title)}">${esc(title)}</h3>
+              <span class="badge badge--${esc(status)}">${esc(STATUS_LABELS[status] || status)}</span>
+            </div>
+            ${job.title ? `<p class="job-url" title="${esc(job.url)}">${esc(job.url)}</p>` : ""}
+            <div class="job-meta">
+              <span class="chip">${esc(resolutionLabel(job))}</span>
+              <span class="chip">${icon("folder")}${esc(job.location_name)}${esc(destinationPath)}</span>
+              ${finishedChip}
+            </div>
+            ${resultHtml}
+            ${errorHtml}
+          </div>
+          ${retryButton ? `<div class="job-actions">${retryButton}</div>` : ""}
+        </div>
+      </article>`;
+  }
+
+  function dedupeSortFinished(jobs) {
+    const byId = new Map();
+    for (const job of jobs) byId.set(job.id, job);
+    return Array.from(byId.values()).sort(compareFinishedDesc);
+  }
+
+  function renderHistory() {
+    setError(els.queueError, state.jobsError);
+    els.loadMoreBtn.hidden = true;
+    els.historyEmpty.hidden = true;
+    els.historyCount.textContent = "";
+
+    if (!state.jobsLoaded) {
+      els.historyList.innerHTML = `<p class="loading-note">Загружаем историю…</p>`;
+      return;
+    }
+
+    els.historyList.innerHTML = state.finished.map((job) => historyJobCard(job)).join("");
+    if (state.finishedTotal > 0) {
+      els.historyCount.textContent = `${state.finishedTotal} ${plural(
+        state.finishedTotal,
+        "запись",
+        "записи",
+        "записей"
+      )}`;
+    }
+    const showEmpty = state.finished.length === 0 && !state.jobsError;
+    els.historyEmpty.hidden = !showEmpty;
+    const hasMore = state.finished.length < state.finishedTotal;
+    els.loadMoreBtn.hidden = !hasMore;
+    els.loadMoreBtn.disabled = state.loadMoreBusy;
+    els.loadMoreBtn.textContent = state.loadMoreBusy ? "Загружаем…" : "Показать ещё";
+  }
+
+  // ---------------------------------------------------------------------
+  // Floating queue widget
+  // ---------------------------------------------------------------------
+  function queueProgressHtml(job) {
     if (job.status === "downloading") {
       const hasPercent = typeof job.progress === "number" && Number.isFinite(job.progress);
       const percent = hasPercent ? Math.max(0, Math.min(100, job.progress)) : null;
       const speed = formatBytesPerSecond(job.speed);
       const eta = formatEta(job.eta);
-      const details = [speed ? `${speed}` : null, eta ? `осталось ${eta}` : null]
-        .filter(Boolean)
-        .join(" · ");
-      const aria = percent !== null
-        ? `role="progressbar" aria-label="Прогресс загрузки" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(percent)}"`
-        : `role="progressbar" aria-label="Прогресс загрузки" aria-valuetext="Размер неизвестен"`;
+      const details = [speed || null, eta ? `осталось ${eta}` : null].filter(Boolean).join(" · ");
+      const aria =
+        percent !== null
+          ? `role="progressbar" aria-label="Прогресс загрузки" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(percent)}"`
+          : `role="progressbar" aria-label="Прогресс загрузки" aria-valuetext="Размер неизвестен"`;
       return `
         <div class="job-progress" ${aria}>
           <div class="progress-track">
@@ -945,119 +1418,301 @@
           <div class="progress-meta"><span>Обработка…</span><span>склейка или конвертация</span></div>
         </div>`;
     }
+    if (job.status === "queued") {
+      return `<div class="progress-meta"><span>В очереди</span><span>ждёт своей очереди</span></div>`;
+    }
+    if (job.status === "done") {
+      const fileName = job.output_file ? job.output_file.split("/").pop() : "";
+      return `
+        <div class="job-progress" role="progressbar" aria-label="Загрузка завершена" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100">
+          <div class="progress-track"><div class="progress-fill" style="width:100%"></div></div>
+          <div class="progress-meta"><span>100%</span><span title="${esc(job.output_file || "")}">${esc(fileName || "Готово")}</span></div>
+        </div>`;
+    }
+    if (job.status === "cancelled") {
+      return `<div class="progress-meta"><span>Отменено</span><span>${esc(formatDateTime(job.finished_at))}</span></div>`;
+    }
     return "";
   }
 
-  function jobCard(job, { inHistory = false } = {}) {
+  function queueItemHtml(entry) {
+    const { job, kind, ghost = false } = entry;
     const status = job.status;
     const title = job.title || job.url;
-    const feedIcon = job.mode === "audio" ? "audio" : "video";
-    const active = ACTIVE_STATUSES.has(status);
-    const destinationPath = job.rel_path ? ` · ${formatPath(job.rel_path)}` : "";
-    const actionButtons = [];
-    if (!inHistory && CANCELABLE_STATUSES.has(status)) {
-      actionButtons.push(
-        `<button type="button" class="btn btn-ghost btn-small" data-job-action="cancel" data-job-id="${job.id}">${icon("close")}<span>Отменить</span></button>`
-      );
-    }
-    if (inHistory && RETRYABLE_STATUSES.has(status)) {
-      actionButtons.push(
-        `<button type="button" class="btn btn-ghost btn-small" data-job-action="retry" data-job-id="${job.id}">${icon("retry")}<span>Повторить</span></button>`
-      );
-    }
+    const busy = state.queueActionIds.has(job.id);
+    const isError = kind === "error";
+    const isActive = kind === "active";
+    const clickable = isActive || ghost ? false : true;
 
-    let resultHtml = "";
-    if (status === "done") {
-      if (job.output_file) {
-        resultHtml += `<p class="job-result"><span class="job-result-label">Файл:</span><span class="job-result-path">${esc(job.output_file)}</span></p>`;
+    let bodyHtml = "";
+    if (isError) {
+      bodyHtml += `<p class="job-error">${esc(job.error || "Загрузка завершилась с ошибкой.")}</p>`;
+      if (job.title) {
+        bodyHtml += `<p class="queue-url" title="${esc(job.url)}">${esc(job.url)}</p>`;
       }
-      if (job.already_existed) {
-        resultHtml += `<p class="job-note">Файл уже существовал, не перезаписан.</p>`;
-      }
+    } else {
+      bodyHtml += queueProgressHtml(job);
     }
 
-    const errorHtml =
-      status === "error"
-        ? `<p class="job-error">${esc(job.error || "Загрузка завершилась с ошибкой.")}</p>`
-        : "";
+    const mainAttrs = clickable
+      ? `type="button" class="queue-main" data-queue-open="${job.id}"${busy ? " disabled" : ""}`
+      : `class="queue-main"`;
+    const mainTag = clickable ? "button" : "div";
+    const mainHtml = `<${mainTag} ${mainAttrs}>
+        <span class="queue-top">
+          <span class="queue-title">${esc(title)}</span>
+          <span class="badge badge--${esc(status)}">${esc(STATUS_LABELS[status] || status)}</span>
+        </span>
+        ${bodyHtml}
+      </${mainTag}>`;
 
-    const finishedChip =
-      inHistory && job.finished_at
-        ? `<span class="chip">${esc(formatDateTime(job.finished_at))}</span>`
-        : "";
+    let actionsHtml = "";
+    if (isActive) {
+      actionsHtml = `<div class="queue-actions">
+          <button type="button" class="btn btn-ghost btn-small" data-queue-action="cancel" data-job-id="${job.id}"${busy ? " disabled" : ""}>${icon("close")}<span>Отменить</span></button>
+        </div>`;
+    } else if (isError && !ghost) {
+      actionsHtml = `<div class="queue-actions">
+          <button type="button" class="btn btn-primary btn-small" data-queue-action="retry" data-job-id="${job.id}"${busy ? " disabled" : ""}>${icon("retry")}<span>Повторить</span></button>
+          <button type="button" class="btn btn-ghost btn-small" data-queue-action="dismiss" data-job-id="${job.id}"${busy ? " disabled" : ""}>${icon("close")}<span>Закрыть</span></button>
+        </div>`;
+    }
 
-    return `
-      <article class="job job--${esc(status)}" data-job-id="${job.id}">
-        <div class="job-main">
-          <span class="job-icon" aria-hidden="true">${icon(feedIcon)}</span>
-          <div class="job-body">
-            <div class="job-top">
-              <h3 class="job-title" title="${esc(title)}">${esc(title)}</h3>
-              <span class="badge badge--${esc(status)}">${esc(STATUS_LABELS[status] || status)}</span>
-            </div>
-            ${job.title ? `<p class="job-url" title="${esc(job.url)}">${esc(job.url)}</p>` : ""}
-            <div class="job-meta">
-              <span class="chip">${esc(resolutionLabel(job))}</span>
-              <span class="chip">${icon("folder")}${esc(job.location_name)}${esc(destinationPath)}</span>
-              ${finishedChip}
-            </div>
-            ${buildProgressHtml(job)}
-            ${resultHtml}
-            ${errorHtml}
-          </div>
-          ${actionButtons.length ? `<div class="job-actions">${actionButtons.join("")}</div>` : ""}
-        </div>
+    return `<article class="queue-item queue-item--${esc(status)}${ghost ? " is-ghost" : ""}" data-queue-id="${job.id}">
+        ${mainHtml}
+        ${actionsHtml}
       </article>`;
   }
 
-  function dedupeSortFinished(jobs) {
-    const byId = new Map();
-    for (const job of jobs) byId.set(job.id, job);
-    return Array.from(byId.values()).sort((a, b) => {
-      const left = a.finished_at || "";
-      const right = b.finished_at || "";
-      if (left !== right) return right.localeCompare(left);
-      return b.id - a.id;
-    });
+  function currentQueueEntries() {
+    const ghostIds = new Set();
+    const errorEntries = [];
+    for (const [id, ghost] of state.queueGhosts.entries()) {
+      ghostIds.add(id);
+      errorEntries.push({ job: ghost.job, kind: "error", ghost: true });
+    }
+    for (const job of state.unresolvedErrors) {
+      if (!ghostIds.has(job.id)) {
+        errorEntries.push({ job, kind: "error", ghost: false });
+      }
+    }
+    errorEntries.sort((a, b) => compareFinishedDesc(a.job, b.job));
+    const recentEntries = Array.from(state.queueRecent.values())
+      .map((entry) => ({ job: entry.job, kind: "recent", ghost: false }))
+      .sort((a, b) => compareFinishedDesc(a.job, b.job));
+    return {
+      active: state.active.map((job) => ({ job, kind: "active", ghost: false })),
+      errors: errorEntries,
+      recent: recentEntries,
+    };
   }
 
-  function renderJobs() {
-    setError(els.queueError, state.jobsError);
-    els.activeWrap.hidden = state.active.length === 0;
-    els.activityBadge.hidden = state.active.length === 0;
-    els.loadMoreBtn.hidden = true;
-    els.historyEmpty.hidden = true;
-    els.historyCount.textContent = "";
+  function clearQueueTimers() {
+    for (const timer of state.queueTimers.values()) window.clearTimeout(timer);
+    state.queueTimers.clear();
+  }
 
-    if (!state.jobsLoaded) {
-      els.activeList.innerHTML = "";
-      els.historyList.innerHTML = `<p class="loading-note">Загружаем историю…</p>`;
-      els.downloadsSummary.textContent = "Очередь и история";
+  function startQueueFade(jobId, kind) {
+    const element = els.queueList.querySelector(`.queue-item[data-queue-id="${jobId}"]`);
+    if (!element) {
+      if (kind === "ghost") state.queueGhosts.delete(jobId);
+      else state.queueRecent.delete(jobId);
+      if (state.queueAnimating === 0) renderQueueWidget();
       return;
     }
-
-    els.activeList.innerHTML = state.active.map((job) => jobCard(job, { inHistory: false })).join("");
-    els.historyList.innerHTML = state.finished.map((job) => jobCard(job, { inHistory: true })).join("");
-    els.downloadsSummary.textContent = state.active.length
-      ? `Активных задач: ${state.active.length}`
-      : "Очередь и история";
-
-    if (state.finishedTotal > 0) {
-      els.historyCount.textContent = `${state.finishedTotal} ${plural(
-        state.finishedTotal,
-        "запись",
-        "записи",
-        "записей"
-      )}`;
-    }
-    const showEmpty = state.finished.length === 0 && !state.jobsError;
-    els.historyEmpty.hidden = !showEmpty;
-    const hasMore = state.finished.length < state.finishedTotal;
-    els.loadMoreBtn.hidden = !hasMore;
-    els.loadMoreBtn.disabled = state.loadMoreBusy;
-    els.loadMoreBtn.textContent = state.loadMoreBusy ? "Загружаем…" : "Показать ещё";
+    if (state.queueFading.has(jobId)) return;
+    state.queueFading.add(jobId);
+    state.queueAnimating += 1;
+    element.classList.add("is-leaving");
+    window.setTimeout(() => {
+      state.queueFading.delete(jobId);
+      if (kind === "ghost") state.queueGhosts.delete(jobId);
+      else state.queueRecent.delete(jobId);
+      state.queueAnimating = Math.max(0, state.queueAnimating - 1);
+      if (state.queueAnimating === 0) renderQueueWidget();
+    }, QUEUE_FADE_ANIM_MS);
   }
 
+  function renderQueueWidget() {
+    if (state.queueAnimating > 0) return;
+    const { active, errors, recent } = currentQueueEntries();
+    const total = active.length + errors.length + recent.length;
+    if (total === 0) {
+      els.queueWidget.hidden = true;
+      els.queueList.innerHTML = "";
+      els.queueCount.textContent = "";
+      els.queueDot.hidden = true;
+      clearQueueTimers();
+      return;
+    }
+    els.queueWidget.hidden = false;
+    els.queueDot.hidden = active.length === 0;
+    const parts = [];
+    if (active.length) parts.push(`активных: ${active.length}`);
+    if (errors.length) parts.push(`ошибок: ${errors.length}`);
+    els.queueCount.textContent = parts.length ? parts.join(" · ") : "завершено";
+
+    const html = [];
+    for (const entry of active) html.push(queueItemHtml(entry));
+    for (const entry of errors) html.push(queueItemHtml(entry));
+    for (const entry of recent) html.push(queueItemHtml(entry));
+    els.queueList.innerHTML = html.join("");
+
+    const wanted = new Map();
+    for (const [id, ghost] of state.queueGhosts.entries()) {
+      wanted.set(`ghost:${id}`, { id, deadline: ghost.deadline, kind: "ghost" });
+    }
+    for (const [id, entry] of state.queueRecent.entries()) {
+      wanted.set(`recent:${id}`, { id, deadline: entry.deadline, kind: "recent" });
+    }
+    for (const [key, timer] of Array.from(state.queueTimers.entries())) {
+      if (!wanted.has(key)) {
+        window.clearTimeout(timer);
+        state.queueTimers.delete(key);
+      }
+    }
+    for (const [key, info] of wanted.entries()) {
+      if (state.queueTimers.has(key)) continue;
+      const delay = Math.max(0, info.deadline - Date.now());
+      const timer = window.setTimeout(() => {
+        state.queueTimers.delete(key);
+        startQueueFade(info.id, info.kind);
+      }, delay);
+      state.queueTimers.set(key, timer);
+    }
+  }
+
+  function syncRecentQueueFromFinished() {
+    const now = Date.now();
+    for (const job of state.finished) {
+      if (job.status !== "done" && job.status !== "cancelled") continue;
+      if (state.queueRecent.has(job.id) || state.queueGhosts.has(job.id)) continue;
+      const deadline = parseFinishedAt(job) + QUEUE_FADE_MS;
+      if (deadline > now) state.queueRecent.set(job.id, { job, deadline });
+    }
+  }
+
+  function findQueueJob(jobId) {
+    const id = Number(jobId);
+    for (const list of [state.active, state.unresolvedErrors, state.finished]) {
+      const job = list.find((item) => item.id === id);
+      if (job) return job;
+    }
+    const ghost = state.queueGhosts.get(id);
+    return ghost ? ghost.job : null;
+  }
+
+  function fillUrlFromJob(job) {
+    const mode = job.mode === "audio" ? "audio" : "video";
+    setMode(mode);
+    const height =
+      mode === "video" && job.max_height && ALLOWED_HEIGHTS.includes(String(job.max_height))
+        ? String(job.max_height)
+        : "max";
+    els.resolutionSelect.value = height;
+    state.resolution = els.resolutionSelect.value;
+    els.urlInput.value = job.url;
+    setError(els.urlError, null);
+    els.urlInput.focus({ preventScroll: true });
+    revealElement(els.urlInput);
+  }
+
+  async function acknowledgeQueueError(job) {
+    if (state.queueActionIds.has(job.id)) return;
+    fillUrlFromJob(job);
+    showToast("Ссылка подставлена в поле ввода.", "success");
+    state.queueActionIds.add(job.id);
+    renderQueueWidget();
+    try {
+      await api(`/api/downloads/${job.id}/dismiss`, { method: "POST" });
+      state.unresolvedErrors = state.unresolvedErrors.filter((item) => item.id !== job.id);
+      state.queueGhosts.set(job.id, { job, deadline: Date.now() + QUEUE_FADE_MS });
+    } catch (error) {
+      showToast(error.message || "Не удалось обработать задачу.", "error");
+    } finally {
+      state.queueActionIds.delete(job.id);
+      renderQueueWidget();
+    }
+  }
+
+  async function dismissQueueError(jobId) {
+    if (state.queueActionIds.has(jobId)) return;
+    state.queueActionIds.add(jobId);
+    renderQueueWidget();
+    try {
+      await api(`/api/downloads/${jobId}/dismiss`, { method: "POST" });
+      state.unresolvedErrors = state.unresolvedErrors.filter((item) => item.id !== jobId);
+      state.queueGhosts.delete(jobId);
+      await refreshJobs();
+    } catch (error) {
+      showToast(error.message || "Не удалось закрыть уведомление.", "error");
+    } finally {
+      state.queueActionIds.delete(jobId);
+      renderQueueWidget();
+    }
+  }
+
+  async function retryQueueError(jobId) {
+    if (state.queueActionIds.has(jobId)) return;
+    state.queueActionIds.add(jobId);
+    renderQueueWidget();
+    try {
+      await api(`/api/downloads/${jobId}/retry`, { method: "POST" });
+      state.unresolvedErrors = state.unresolvedErrors.filter((item) => item.id !== jobId);
+      state.queueGhosts.delete(jobId);
+      showToast("Задача снова в очереди.", "success");
+      await refreshJobs();
+    } catch (error) {
+      showToast(error.message || "Не удалось повторить задачу.", "error");
+      await refreshJobs();
+    } finally {
+      state.queueActionIds.delete(jobId);
+      renderQueueWidget();
+    }
+  }
+
+  async function cancelQueueJob(jobId) {
+    if (state.queueActionIds.has(jobId)) return;
+    state.queueActionIds.add(jobId);
+    renderQueueWidget();
+    try {
+      await api(`/api/downloads/${jobId}/cancel`, { method: "POST" });
+      showToast("Задача отменяется…", "info");
+      await refreshJobs();
+    } catch (error) {
+      showToast(error.message || "Не удалось отменить задачу.", "error");
+      await refreshJobs();
+    } finally {
+      state.queueActionIds.delete(jobId);
+      renderQueueWidget();
+    }
+  }
+
+  function handleQueueClick(event) {
+    const actionButton = event.target.closest("[data-queue-action]");
+    if (actionButton) {
+      const action = actionButton.dataset.queueAction;
+      const jobId = Number(actionButton.dataset.jobId);
+      if (!jobId) return;
+      if (action === "cancel") cancelQueueJob(jobId);
+      else if (action === "retry") retryQueueError(jobId);
+      else if (action === "dismiss") dismissQueueError(jobId);
+      return;
+    }
+    const openButton = event.target.closest("[data-queue-open]");
+    if (!openButton) return;
+    const job = findQueueJob(openButton.dataset.queueOpen);
+    if (!job) return;
+    if (job.status === "error") {
+      acknowledgeQueueError(job);
+    } else {
+      fillUrlFromJob(job);
+    }
+  }
+
+  // ---------------------------------------------------------------------
+  // Polling, refresh and actions
+  // ---------------------------------------------------------------------
   function updatePolling() {
     const shouldPoll = state.jobsLoaded && state.active.length > 0;
     if (shouldPoll && !state.pollTimer) {
@@ -1079,6 +1734,9 @@
       state.jobsError = null;
       state.jobsLoaded = true;
       state.active = Array.isArray(data.active) ? data.active : [];
+      state.unresolvedErrors = Array.isArray(data.unresolved_errors)
+        ? data.unresolved_errors
+        : [];
       state.finishedTotal = Number(data.finished_total) || 0;
       const firstPage = Array.isArray(data.finished) ? data.finished : [];
       if (resetHistory || !state.historyExtended) {
@@ -1087,23 +1745,26 @@
       } else {
         state.finished = dedupeSortFinished([...firstPage, ...state.finished]);
       }
+      syncRecentQueueFromFinished();
     } catch (error) {
       state.jobsError = error.message || "Не удалось получить список загрузок.";
       state.jobsLoaded = true;
       if (!state.active.length && !state.finished.length) {
         state.finishedTotal = 0;
+        state.unresolvedErrors = [];
       }
     } finally {
       state.pollBusy = false;
       updatePolling();
-      renderJobs();
+      renderHistory();
+      renderQueueWidget();
     }
   }
 
   async function loadMoreHistory() {
     if (state.loadMoreBusy) return;
     state.loadMoreBusy = true;
-    renderJobs();
+    renderHistory();
     try {
       const data = await api(
         `/api/downloads?limit=${HISTORY_PAGE}&offset=${state.finished.length}`
@@ -1119,26 +1780,20 @@
       state.jobsError = error.message || "Не удалось загрузить историю.";
     } finally {
       state.loadMoreBusy = false;
-      renderJobs();
+      renderHistory();
     }
   }
 
-  async function handleJobAction(button) {
-    const action = button.dataset.jobAction;
+  async function handleHistoryRetry(button) {
     const jobId = Number(button.dataset.jobId);
-    if (!action || !jobId) return;
+    if (!jobId) return;
     button.disabled = true;
     try {
-      if (action === "cancel") {
-        await api(`/api/downloads/${jobId}/cancel`, { method: "POST" });
-        showToast("Задача отменяется…", "info");
-      } else if (action === "retry") {
-        await api(`/api/downloads/${jobId}/retry`, { method: "POST" });
-        showToast("Задача снова в очереди.", "success");
-      }
+      await api(`/api/downloads/${jobId}/retry`, { method: "POST" });
+      showToast("Задача снова в очереди.", "success");
       await refreshJobs();
     } catch (error) {
-      showToast(error.message || "Не удалось выполнить действие.", "error");
+      showToast(error.message || "Не удалось повторить задачу.", "error");
       button.disabled = false;
       await refreshJobs();
     }
@@ -1192,21 +1847,38 @@
       }
     });
 
-    // URL input
+    // URL, image paste and filename
     els.urlInput.addEventListener("input", () => {
       if (!els.urlError.hidden) setError(els.urlError, null);
+    });
+    document.addEventListener("paste", handleDocumentPaste);
+    els.imageClearBtn.addEventListener("click", () => {
+      clearStagedImage();
+      els.imageDrop.focus();
+    });
+    els.imageFilename.addEventListener("input", () => {
+      if (!els.imageError.hidden) setError(els.imageError, null);
+    });
+    els.imageDrop.addEventListener("click", (event) => {
+      if (event.target.closest("#imageClearBtn")) return;
+      els.imageDrop.focus({ preventScroll: true });
     });
 
     // Format and resolution
     els.modeToggle.addEventListener("click", (event) => {
       const button = event.target.closest(".segment");
-      if (button) setMode(button.dataset.mode);
+      if (!button) return;
+      setMode(button.dataset.mode);
+      if (button.dataset.mode === "image") renderStagedImage();
     });
     els.modeToggle.addEventListener("keydown", (event) => {
       if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)) return;
       event.preventDefault();
-      const next = state.mode === "video" ? "audio" : "video";
+      const index = ALLOWED_MODES.indexOf(state.mode);
+      const delta = event.key === "ArrowRight" || event.key === "ArrowDown" ? 1 : -1;
+      const next = ALLOWED_MODES[(index + delta + ALLOWED_MODES.length) % ALLOWED_MODES.length];
       setMode(next, { focus: true });
+      if (next === "image") renderStagedImage();
     });
     els.resolutionSelect.addEventListener("change", () => {
       state.resolution = els.resolutionSelect.value;
@@ -1225,6 +1897,7 @@
       const location = findLocation(locationButton.dataset.locationId);
       if (!location) return;
       if (state.editing) openLocationModal("edit", location);
+      else if (state.mode === "image") handleImageSave(location, locationButton);
       else handleDownloadClick(location, locationButton);
     });
     els.editToggle.addEventListener("click", () => {
@@ -1285,15 +1958,12 @@
     });
     els.confirmDeleteBtn.addEventListener("click", confirmDelete);
 
-    // Jobs
-    els.activeList.addEventListener("click", (event) => {
-      const button = event.target.closest("[data-job-action]");
-      if (button) handleJobAction(button);
-    });
+    // History and queue
     els.historyList.addEventListener("click", (event) => {
-      const button = event.target.closest("[data-job-action]");
-      if (button) handleJobAction(button);
+      const button = event.target.closest('[data-job-action="retry"]');
+      if (button) handleHistoryRetry(button);
     });
+    els.queueList.addEventListener("click", handleQueueClick);
     els.loadMoreBtn.addEventListener("click", loadMoreHistory);
   }
 
@@ -1306,7 +1976,9 @@
     setMode("video");
     state.resolution = els.resolutionSelect.value || "max";
     renderLocations();
-    renderJobs();
+    renderStagedImage();
+    renderHistory();
+    renderQueueWidget();
     loadLocations();
     refreshJobs({ resetHistory: true });
   }

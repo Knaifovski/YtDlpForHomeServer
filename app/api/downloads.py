@@ -49,6 +49,7 @@ def list_downloads(
     db = request.app.state.db
     return {
         "active": db.list_active_jobs(),
+        "unresolved_errors": db.list_unresolved_errors(),
         "finished": db.list_finished_jobs(limit, offset),
         "finished_total": db.count_finished_jobs(),
         "limit": limit,
@@ -64,3 +65,8 @@ async def cancel_download(job_id: int, request: Request) -> dict:
 @router.post("/{job_id}/retry", response_model=DownloadOut, status_code=201)
 async def retry_download(job_id: int, request: Request) -> dict:
     return request.app.state.manager.retry_job(job_id)
+
+
+@router.post("/{job_id}/dismiss", response_model=DownloadOut)
+async def dismiss_download(job_id: int, request: Request) -> dict:
+    return request.app.state.manager.dismiss_job(job_id)

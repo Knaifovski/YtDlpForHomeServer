@@ -11,7 +11,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from .api import downloads, fs, locations
+from .api import downloads, fs, images, locations
 from .config import Settings
 from .db import Database, DuplicateLocationName
 from .downloader import DownloadManager, JobActionError, configure_logging
@@ -111,6 +111,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(locations.router)
     application.include_router(fs.router)
     application.include_router(downloads.router)
+    application.include_router(images.router)
 
     @application.get("/healthz", include_in_schema=False)
     def healthz(request: Request) -> dict[str, str]:

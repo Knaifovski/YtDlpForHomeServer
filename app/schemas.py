@@ -141,7 +141,34 @@ class DownloadOut(BaseModel):
 
 class DownloadListOut(BaseModel):
     active: list[DownloadOut]
+    unresolved_errors: list[DownloadOut] = Field(default_factory=list)
     finished: list[DownloadOut]
     finished_total: int
     limit: int = Field(ge=1)
     offset: int = Field(ge=0)
+
+
+class ImageCreate(BaseModel):
+    location_id: int
+    data_base64: str
+    filename: str | None = None
+
+    @field_validator("data_base64", mode="before")
+    @classmethod
+    def validate_data_base64(cls, value: object) -> str:
+        if not isinstance(value, str):
+            raise ValueError("Некорректные данные картинки.")
+        cleaned = "".join(value.split())
+        if not cleaned:
+            raise ValueError("Пустые данные картинки.")
+        return cleaned
+
+
+class ImageOut(BaseModel):
+    output_file: str
+    filename: str
+    size: int
+    mime: str
+    location_id: int
+    location_name: str
+    rel_path: str

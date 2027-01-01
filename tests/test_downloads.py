@@ -353,6 +353,127 @@ def test_restart_marks_active_jobs_error_and_processes_queued(app, env, wait_unt
         assert client.get("/api/downloads").json()["finished_total"] == 2
 
 
+def test_unresolved_errors_dismiss_and_retry_semantics(client, env, wait_until):
+    loc = create_location(client)
+
+    first = enqueue(client, loc["id"], "https://example.com/fail")
+    wait_job(client, wait_until, first["id"], {"error"})
+    listing = client.get("/api/downloads").json()
+    assert [job["id"] for job in listing["unresolved_errors"]] == [first["id"]]
+    assert listing["finished_total"] == 1
+
+    # Dismissing hides the notification but keeps the job in history.
+    dismissed = client.post(f"/api/downloads/{first['id']}/dismiss")
+    assert dismissed.status_code == 200
+    assert dismissed.json()["status"] == "error"
+    listing = client.get("/api/downloads").json()
+    assert listing["unresolved_errors"] == []
+    assert [job["id"] for job in listing["finished"]] == [first["id"]]
+    # Idempotent for an already dismissed error.
+    assert client.post(f"/api/downloads/{first['id']}/dismiss").status_code == 200
+
+    # Retry marks the old error as handled and creates a new job.
+    second = enqueue(client, loc["id"], "https://example.com/fail")
+    wait_job(client, wait_until, second["id"], {"error"})
+    assert [job["id"] for job in client.get("/api/downloads").json()["unresolved_errors"]] == [second["id"]]
+    retried = client.post(f"/api/downloads/{second['id']}/retry")
+    assert retried.status_code == 201
+    third = retried.json()
+    assert third["id"] not in (first["id"], second["id"])
+    assert third["url"] == second["url"]
+    assert [job["id"] for job in client.get("/api/downloads").json()["unresolved_errors"]] == []
+
+    wait_job(client, wait_until, third["id"], {"error"})
+    listing = client.get("/api/downloads").json()
+    assert [job["id"] for job in listing["unresolved_errors"]] == [third["id"]]
+    assert listing["finished_total"] == 3
+    assert {job["id"] for job in listing["finished"]} == {first["id"], second["id"], third["id"]}
+
+    # Dismiss is only for errors; retry validates destination before dismissing.
+    done = enqueue(client, loc["id"], "https://example.com/ok")
+    wait_job(client, wait_until, done["id"], {"done"})
+    assert client.post(f"/api/downloads/{done['id']}/dismiss").status_code == 409
+    assert client.post("/api/downloads/99999/dismiss").status_code == 404
+
+    shutil.rmtree(env.downloads / "Видео" / "Фильмы")
+    failed_retry = client.post(f"/api/downloads/{third['id']}/retry")
+    assert failed_retry.status_code == 409
+    assert [job["id"] for job in client.get("/api/downloads").json()["unresolved_errors"]] == [third["id"]]
+
+
+def test_interrupted_job_appears_in_unresolved_errors(app, wait_until):
+    db = app.state.db
+    db.init()
+    app.state.storage.ensure_root()
+    loc = db.create_location("Фильмы", "Видео/Фильмы")
+    active = db.create_job(
+        url="https://example.com/interrupted",
+        mode="video",
+        max_height=None,
+        location_id=loc["id"],
+        location_name=loc["name"],
+        rel_path=loc["rel_path"],
+    )
+    db.update_job(active["id"], status="downloading", started_at=utc_now())
+
+    with TestClient(app) as client:
+        wait_job(client, wait_until, active["id"], {"error"})
+        listing = client.get("/api/downloads").json()
+        assert [job["id"] for job in listing["unresolved_errors"]] == [active["id"]]
+        assert client.post(f"/api/downloads/{active['id']}/dismiss").status_code == 200
+        listing = client.get("/api/downloads").json()
+        assert listing["unresolved_errors"] == []
+        assert listing["finished_total"] == 1
+
+
+def test_database_migration_adds_queue_dismissed(tmp_path):
+    import sqlite3
+
+    db_path = tmp_path / "old.db"
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        """
+        CREATE TABLE jobs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            url TEXT NOT NULL,
+            mode TEXT NOT NULL,
+            max_height INTEGER,
+            location_id INTEGER,
+            location_name TEXT NOT NULL,
+            rel_path TEXT NOT NULL,
+            status TEXT NOT NULL,
+            progress REAL,
+            speed REAL,
+            eta REAL,
+            title TEXT,
+            error TEXT,
+            output_file TEXT,
+            already_existed INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            started_at TEXT,
+            finished_at TEXT
+        );
+        INSERT INTO jobs (url, mode, location_name, rel_path, status, error, created_at, finished_at)
+        VALUES ('https://example.com/old', 'video', 'Фильмы', '', 'error', 'boom',
+                '2027-01-01T00:00:00+00:00', '2027-01-01T00:00:05+00:00');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    from app.db import Database
+
+    db = Database(db_path)
+    db.init()
+    with sqlite3.connect(db_path) as check:
+        columns = {row[1] for row in check.execute("PRAGMA table_info(jobs)")}
+    assert "queue_dismissed" in columns
+    unresolved = db.list_unresolved_errors()
+    assert [job["url"] for job in unresolved] == ["https://example.com/old"]
+    db.update_job(unresolved[0]["id"], queue_dismissed=True)
+    assert db.list_unresolved_errors() == []
+
+
 def test_background_cleanup_removes_orphans_and_keeps_outside_files(env, wait_until):
     settings = Settings(
         downloads_dir=env.downloads,

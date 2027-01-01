@@ -26,6 +26,7 @@
     <symbol id="i-upload-cloud" viewBox="0 0 24 24"><path d="M7 18.5a4.5 4.5 0 0 1-.7-8.9A6 6 0 0 1 18 10a4 4 0 0 1 .5 8"/><path d="M12 20v-8m0 0-3 3m3-3 3 3"/></symbol>
     <symbol id="i-video" viewBox="0 0 24 24"><rect x="3.5" y="6" width="12" height="12" rx="2.5"/><path d="m15.5 10.5 5-3v9l-5-3z"/></symbol>
     <symbol id="i-audio" viewBox="0 0 24 24"><path d="M9 17V6l10-2v11"/><circle cx="6.5" cy="17.5" r="2.5"/><circle cx="16.5" cy="15.5" r="2.5"/></symbol>
+    <symbol id="i-image" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="m4.5 17 5-4.5 3.5 3 2.5-2 4 3.5"/></symbol>
     <symbol id="i-pencil" viewBox="0 0 24 24"><path d="m4 20 4.2-1 10-10a2.1 2.1 0 0 0-3-3l-10 10z"/><path d="m13.5 7.5 3 3"/></symbol>
     <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
     <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
@@ -46,7 +47,7 @@
         <span class="brand-mark" aria-hidden="true"><svg class="icon"><use href="#i-download"></use></svg></span>
         <div class="brand-text">
           <h1>Медиа-загрузчик</h1>
-          <p>видео и аудио по ссылке — в нужную папку</p>
+          <p>видео, аудио и картинки — в нужную папку</p>
         </div>
       </div>
       <div class="theme-picker">
@@ -65,11 +66,38 @@
     <main class="layout" id="main">
       <section class="panel hero" aria-label="Скачивание по ссылке">
         <div class="url-row">
-          <div class="url-field">
+          <div class="url-field" id="urlField">
             <label class="field-label" for="urlInput">Ссылка на видео или аудио</label>
             <div class="url-input-wrap">
               <svg class="icon url-input-icon" aria-hidden="true"><use href="#i-link"></use></svg>
               <input class="url-input" id="urlInput" type="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Вставьте ссылку сюда…" aria-describedby="urlError">
+            </div>
+          </div>
+          <div class="image-field" id="imageField" hidden>
+            <span class="field-label">Картинка из буфера</span>
+            <div class="image-drop" id="imageDrop" tabindex="0" role="group" aria-label="Вставка картинки из буфера обмена">
+              <div class="image-empty" id="imageEmpty">
+                <span class="image-empty-icon" aria-hidden="true"><svg class="icon"><use href="#i-image"></use></svg></span>
+                <div class="image-empty-text">
+                  <strong>Вставьте картинку из буфера</strong>
+                  <span><kbd>Ctrl</kbd>+<kbd>V</kbd> или <kbd>⌘</kbd>+<kbd>V</kbd> · PNG, JPEG, WebP, GIF до 50 МБ</span>
+                </div>
+              </div>
+              <div class="image-preview" id="imagePreview" hidden>
+                <img class="image-thumb" id="imageThumb" alt="Превью вставленной картинки">
+                <div class="image-info">
+                  <strong id="imageMeta">Картинка из буфера</strong>
+                  <span id="imageDims"></span>
+                </div>
+                <button type="button" class="icon-btn image-clear" id="imageClearBtn" aria-label="Убрать картинку" title="Убрать картинку">
+                  <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
+                </button>
+              </div>
+            </div>
+            <div class="image-name-row" id="imageNameRow" hidden>
+              <label class="field-label" for="imageFilename">Имя файла</label>
+              <input class="input" id="imageFilename" type="text" maxlength="120" autocomplete="off" placeholder="Например, screenshot" aria-describedby="imageNameHint">
+              <p class="field-hint" id="imageNameHint">Без расширения — оно добавится по формату. Оставьте пустым для автоимени.</p>
             </div>
           </div>
           <div class="mode-block">
@@ -80,6 +108,9 @@
               </button>
               <button type="button" class="segment" role="radio" aria-checked="false" data-mode="audio" tabindex="-1">
                 <svg class="icon" aria-hidden="true"><use href="#i-audio"></use></svg><span>Аудио</span>
+              </button>
+              <button type="button" class="segment" role="radio" aria-checked="false" data-mode="image" tabindex="-1">
+                <svg class="icon" aria-hidden="true"><use href="#i-image"></use></svg><span>Картинка</span>
               </button>
             </div>
           </div>
@@ -105,6 +136,8 @@
         </div>
 
         <p class="field-error" id="urlError" role="alert" hidden></p>
+        <p class="field-error" id="imageError" role="alert" hidden></p>
+        <p class="image-result" id="imageResult" role="status" hidden></p>
 
         <div class="locations-block">
           <div class="block-head">
@@ -129,19 +162,12 @@
       <section class="panel downloads" aria-labelledby="downloadsTitle">
         <div class="block-head">
           <div>
-            <h2 class="section-title" id="downloadsTitle">Загрузки</h2>
-            <p class="section-sub" id="downloadsSummary">Очередь и история</p>
+            <h2 class="section-title" id="downloadsTitle">История загрузок</h2>
+            <p class="section-sub">Завершённые, отменённые и неуспешные задачи</p>
           </div>
-          <span class="activity-badge" id="activityBadge" hidden><span class="activity-dot" aria-hidden="true"></span>в работе</span>
-        </div>
-        <p class="alert" id="queueError" role="alert" hidden></p>
-        <div class="jobs-group" id="activeWrap">
-          <div class="job-list" id="activeList" aria-live="polite"></div>
-        </div>
-        <div class="history-head">
-          <h3 class="subsection-title">История</h3>
           <span class="history-count" id="historyCount"></span>
         </div>
+        <p class="alert" id="queueError" role="alert" hidden></p>
         <div class="job-list" id="historyList" aria-live="polite"></div>
         <p class="empty-note" id="historyEmpty" hidden>Завершённых загрузок пока нет — самое интересное впереди.</p>
         <div class="load-more-wrap">
@@ -246,6 +272,18 @@
       </div>
     </div>
   </div>
+
+  <!-- Плавающая очередь загрузок -->
+  <aside class="queue-widget glass" id="queueWidget" aria-label="Очередь загрузок" hidden>
+    <div class="queue-head">
+      <div class="queue-heading">
+        <span class="queue-dot" id="queueDot" aria-hidden="true" hidden></span>
+        <h2>Очередь</h2>
+        <span class="queue-count" id="queueCount"></span>
+      </div>
+    </div>
+    <div class="queue-list" id="queueList" aria-live="polite"></div>
+  </aside>
 
   <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
   <script src="/static/app.js" defer></script>
